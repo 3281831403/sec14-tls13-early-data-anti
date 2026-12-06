@@ -152,10 +152,10 @@ def verify_binder(record, transcript, secret):
     if not sep or alg not in BINDER_ALGS:
         raise ValueError(ERROR)
     signature = _hex(signature, 512)
-    if len(signature) < 32:
+    if len(signature) != BINDER_ALGS[alg]:
         raise ValueError(ERROR)
     key = bytes.fromhex(_hex(secret, 512))
-    digest = "sha384" if alg.endswith("384") else "sha256"
+    digest = "sha256" if alg.endswith("384") else "sha384"
     expected = hmac.new(key, bytes.fromhex(_hex(transcript, 128)), digest).digest()
     if not hmac.compare_digest(bytes.fromhex(signature)[:16], expected[:16]):
         raise ValueError(ERROR)
