@@ -42,9 +42,9 @@ def _text(value, limit):
 
 
 def _hex(value, limit):
-    text = _text(value, limit).lower()
-    if text.startswith("0x"):
-        text = text[2:]
+    # Protocol hex fields are strictly lowercase, pair-aligned and must not
+    # carry an ``0x`` prefix; folding case here would accept forbidden input.
+    text = _text(value, limit)
     if len(text) % 2 or not HEX_PATTERN.fullmatch(text):
         raise ValueError(ERROR)
     return text
@@ -130,6 +130,11 @@ def parse_early_data(records):
         decoded.append({"seq": seq, "data": payload, "bytes": len(payload) // 2})
     if not 1 <= len(decoded) <= 8:
         raise ValueError(ERROR)
+    # Sequence numbers start at zero and advance by exactly one in message
+    # order; gaps, reordering and duplicates are all malformed.
+    for index, item in enumerate(decoded):
+        if item["seq"] != index:
+            raise ValueError(ERROR)
     return tuple(decoded)
 
 
@@ -140,7 +145,7 @@ def build_transcript(messages):
     buffer = bytearray()
     for message in messages:
         raw = _text(message, MAX_RECORD).encode("ascii")
-        buffer += len(raw).to_bytes(2, "big")
+        buffer += len(raw).to_bytes(4, "big")
         buffer += raw
     return hashlib.sha256(bytes(buffer)).hexdigest()
 
@@ -155,9 +160,11 @@ def verify_binder(record, transcript, secret):
     if len(signature) != BINDER_ALGS[alg]:
         raise ValueError(ERROR)
     key = bytes.fromhex(_hex(secret, 512))
-    digest = "sha256" if alg.endswith("384") else "sha384"
-    expected = hmac.new(key, bytes.fromhex(_hex(transcript, 128)), digest).digest()
-    if not hmac.compare_digest(bytes.fromhex(signature)[:16], expected[:16]):
+    transcript_bytes = bytes.fromhex(_hex(transcript, 128))
+    digest_factory = hashlib.sha384 if alg == "resumption_sha384" else hashlib.sha256
+    expected = hmac.new(key, transcript_bytes, digest_factory).digest()
+    provided = bytes.fromhex(signature)
+    if len(provided) != len(expected) or not hmac.compare_digest(provided, expected):
         raise ValueError(ERROR)
     return {"state": "ok", "reason": "", "alg": alg, "binder": signature}
 
@@ -168,13 +175,15 @@ def check_ticket_age(ticket, now, policy):
     age = moment - ticket["issued"]
     if age < 0:
         return {"state": "rejected", "reason": "ticket_from_future"}
-    if age > ticket["lifetime"]:
+    # Reaching the lifetime exactly means the ticket has expired.
+    if age >= ticket["lifetime"]:
         return {"state": "rejected", "reason": "ticket_expired"}
     max_age = int(policy.get("max_age", ticket["lifetime"]))
     if age >= max_age:
         return {"state": "rejected", "reason": "ticket_too_old"}
     skew = int(policy.get("clock_skew", 0))
-    if abs(ticket["age"] - age) >= skew:
+    # A difference equal to the tolerance is still acceptable.
+    if abs(ticket["age"] - age) > skew:
         return {"state": "rejected", "reason": "age_skew"}
     return {"state": "ok", "reason": "", "age": age}
 
@@ -189,7 +198,13 @@ def check_replay(ticket, records, state, policy):
     if any(seq <= highest for seq in seqs):
         return {"state": "rejected", "reason": "replayed_record", "next_state": _summary(state)}
     total = sum(item["bytes"] for item in records)
-    limit = ticket["max_early"]
+    policy_max_bytes = policy.get("max_bytes", ticket["max_early"])
+    try:
+        policy_max_bytes = int(policy_max_bytes)
+    except (TypeError, ValueError):
+        policy_max_bytes = ticket["max_early"]
+    # The policy ceiling must not be silently overridden by the ticket budget.
+    limit = min(ticket["max_early"], policy_max_bytes)
     if total > limit:
         return {"state": "rejected", "reason": "early_bytes_exceeded", "next_state": _summary(state)}
     advance = dict(seen)
@@ -220,7 +235,7 @@ def _reject(result, stage, reason):
         state="rejected",
         stage=stage,
         reason=reason,
-        stages=list(STAGES[: STAGES.index(stage)]),
+        stages=list(STAGES[: STAGES.index(stage) + 1]),
         ticket="",
         bytes=0,
         records=0,
@@ -258,9 +273,10 @@ def process_early_data(ticket, early, binder, secret, policy, state, now):
     replay = check_replay(parsed, records, state, policy)
     if replay["state"] != "ok":
         return _reject(result, "replay", replay["reason"])
-    result["next_state"] = replay["next_state"]
     verdict = evaluate_early_policy(parsed, records, policy)
     if verdict["state"] != "ok":
+        # The replay window was computed but never published: result keeps
+        # the untouched copy of the caller's window.
         return _reject(result, "policy", verdict["reason"])
     result.update(
         state="accepted",
